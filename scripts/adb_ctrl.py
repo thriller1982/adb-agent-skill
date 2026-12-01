@@ -30,6 +30,17 @@ STATE_DIR = Path(tempfile.gettempdir()) / "adb_agent_skill"
 BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
 DISPLAY_REAL_RE = re.compile(r"mOverrideDisplayInfo=DisplayInfo\{.*?real\s+(\d+)\s+x\s+(\d+)")
 BASE_REAL_RE = re.compile(r"mBaseDisplayInfo=DisplayInfo\{.*?real\s+(\d+)\s+x\s+(\d+)")
+FOCUS_WIN_RE = re.compile(r"mCurrentFocus=Window\{[0-9a-fA-F]+\s+u\d+\s+([^\s\}]+)")
+FOCUSED_APP_RE = re.compile(r"mFocusedApp=ActivityRecord\{[0-9a-fA-F]+\s+u\d+\s+([^\s\}]+)")
+
+SHARE_SHEET_MARKERS = ("chooseractivity", "resolveractivity", "intentresolver", "sharesheet")
+HIGH_RISK_TEXT_KEYWORDS = (
+    "分享", "转发", "朋友圈", "qq", "微信", "wechat", "weibo", "微博",
+    "发送", "发表", "发布", "支付", "付款", "转账", "下单", "购买",
+    "删除", "卸载", "注销", "格式化", "重置",
+    "share", "send", "checkout", "delete", "uninstall",
+)
+HIGH_RISK_ID_RE = re.compile(r"(?:^|[_\W])(share|send|pay|delete|qq|wechat)(?:$|[_\W])")
 
 KEY_ALIASES: dict[str, int] = {
     "home": 3,
@@ -244,6 +255,15 @@ class AdbClient:
             return int(m.group(1)), int(m.group(2))
         raw_path, _, _, _ = _state_paths(self.serial)
         return self.screencap(raw_path)
+
+    def current_focus(self) -> str:
+        """Return foreground window/activity identifier (e.g. 'com.pkg/.Activity')."""
+        out = self.shell("dumpsys", "window", check=False, timeout=8)
+        matches = [m for m in FOCUS_WIN_RE.findall(out) if m and m != "null"]
+        if matches:
+            return matches[-1]
+        app_matches = [m for m in FOCUSED_APP_RE.findall(out) if m and m != "null"]
+        return app_matches[-1] if app_matches else ""
 
     def screencap(self, out_path: Path) -> tuple[int, int]:
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -774,6 +794,51 @@ def _auto_second_finger(x: int, y: int, w: int, h: int, offset: int = 80) -> tup
     return x2, max(margin, min(h - margin, y))
 
 
+def _is_sharesheet(focus: str) -> bool:
+    low = focus.lower()
+    return any(marker in low for marker in SHARE_SHEET_MARKERS)
+
+
+def _element_risk_hits(el: dict[str, Any]) -> list[str]:
+    label_blob = f"{el.get('text', '')} {el.get('desc', '')}".lower()
+    hits = [kw for kw in HIGH_RISK_TEXT_KEYWORDS if kw in label_blob]
+    res_id = (el.get("resource_id") or "").lower()
+    if res_id:
+        for m in HIGH_RISK_ID_RE.findall(res_id):
+            if m not in hits:
+                hits.append(f"id:{m}")
+    return hits
+
+
+def _assert_safe_target(
+    client: AdbClient,
+    target: dict[str, Any],
+    saved_focus: str,
+    force: bool,
+    now_focus: str | None = None,
+) -> None:
+    if force:
+        return
+    focus = now_focus if now_focus is not None else client.current_focus()
+    if focus and _is_sharesheet(focus):
+        raise RuntimeError(
+            f"Blocked action on [{target.get('id', '?')}]: foreground is System ShareSheet ({focus!r}). "
+            "Run 'key back' if unintended, or pass --force if explicitly requested."
+        )
+    if saved_focus and focus and saved_focus != focus:
+        raise RuntimeError(
+            f"Blocked action on [{target.get('id', '?')}]: foreground changed since last inspect "
+            f"({saved_focus!r} -> {focus!r}). Re-run 'inspect' first, or pass --force."
+        )
+    hits = _element_risk_hits(target)
+    if hits:
+        raise RuntimeError(
+            f"Blocked high-risk target [{target.get('id', '?')}] (text={target.get('text')!r}, "
+            f"desc={target.get('desc')!r}, matched={hits}). Verify user explicitly asked for this, "
+            "then re-run with --force."
+        )
+
+
 def _execute_point_action(
     client: AdbClient,
     x: int,
@@ -839,6 +904,7 @@ def cmd_doctor(args: argparse.Namespace) -> None:
 
 def cmd_inspect(client: AdbClient, args: argparse.Namespace) -> None:
     raw_path, som_path, xml_path, state_path = _state_paths(client.serial)
+    focus = client.current_focus()
     w, h = client.screencap(raw_path)
 
     elements: list[dict[str, Any]] = []
@@ -879,6 +945,7 @@ def cmd_inspect(client: AdbClient, args: argparse.Namespace) -> None:
 
     state = {
         "serial": client.serial,
+        "focus": focus,
         "width": w,
         "height": h,
         "raw_path": str(raw_path),
@@ -888,6 +955,9 @@ def cmd_inspect(client: AdbClient, args: argparse.Namespace) -> None:
     state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
     print(f"DEVICE: {client.serial}  SIZE: {w}x{h}  GRID: {'ON' if use_grid else 'OFF'}")
+    print(f"FOCUS: {focus or 'unknown'}")
+    if focus and _is_sharesheet(focus):
+        print("FOCUS_WARNING: System ShareSheet/Chooser is active! Do NOT tap blindly; run 'key back' if unintended.")
     print(f"RAW: {raw_path}")
     print(f"SOM: {som_path}")
     if not xml_ok:
@@ -915,6 +985,8 @@ def cmd_inspect(client: AdbClient, args: argparse.Namespace) -> None:
             flags.append("scroll")
         if flags:
             parts.append(f'({",".join(flags)})')
+        if _element_risk_hits(el):
+            parts.append("[WARN:high-risk]")
         parts.append(f"center=({el['center'][0]},{el['center'][1]})")
         parts.append(f"bounds={el['bounds']}")
         print(" ".join(parts))
@@ -925,6 +997,7 @@ def cmd_tap_id(client: AdbClient, args: argparse.Namespace) -> None:
     target = next((e for e in state["elements"] if e["id"] == args.element_id), None)
     if not target:
         raise ValueError(f"Element id [{args.element_id}] not found in last inspect state.")
+    _assert_safe_target(client, target, state.get("focus", ""), force=args.force)
     cx = target["center"][0] + args.offset_x
     cy = target["center"][1] + args.offset_y
     w, h = int(state["width"]), int(state["height"])
@@ -934,6 +1007,7 @@ def cmd_tap_id(client: AdbClient, args: argparse.Namespace) -> None:
 
 def cmd_tap_match(client: AdbClient, args: argparse.Namespace) -> None:
     raw_path, _, xml_path, _ = _state_paths(client.serial)
+    focus = client.current_focus()
     w, h = client.screencap(raw_path)
     elements: list[dict[str, Any]] = []
     if not args.ocr:
@@ -956,6 +1030,7 @@ def cmd_tap_match(client: AdbClient, args: argparse.Namespace) -> None:
         raise ValueError(f"No UI or OCR element matching {q!r} found.")
     idx = min(args.index, len(matches) - 1)
     target = matches[idx]
+    _assert_safe_target(client, target, focus, force=args.force, now_focus=focus)
     cx, cy = target["center"]
     label = f"match #{idx} for {q!r} "
     _execute_point_action(client, cx, cy, w, h, args, label=label)
@@ -1093,6 +1168,11 @@ def _add_point_action_flags(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--hold", type=int, default=70, help="Hold ms for tap/two-finger (default: 70)")
     sp.add_argument("--duration", type=int, default=650, help="Long-press duration ms (default: 650)")
     sp.add_argument("--right-mode", choices=["simultaneous", "hold-tap"], default="simultaneous")
+    sp.add_argument(
+        "--force",
+        action="store_true",
+        help="Bypass focus-change, ShareSheet, and [WARN:high-risk] target guards",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:

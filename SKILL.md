@@ -9,6 +9,17 @@ Use `scripts/adb_ctrl.py` inside this skill folder instead of raw `adb shell inp
 
 `adb` is resolved automatically from `--adb`, `ADB_PATH`, `PATH`, `ANDROID_HOME` / `ANDROID_SDK_ROOT`, or standard Android SDK install paths.
 
+## Mandatory Safety Rules (Prevent Misclicks & Unintended Sharing)
+
+1. **Verify foreground (`FOCUS:`) before every tap**: Always inspect the latest `FOCUS:` line and `som.png` / `ELEMENTS` table. Never chain blind coordinate taps across transitions without re-running `inspect`.
+2. **Do NOT trigger external/irreversible actions unasked**: Never tap Share (`分享` / `转发`), social apps (`QQ` / `微信` / `微博` / `朋友圈`), Send (`发送` / `发布`), Payment (`支付` / `转账` / `下单`), Delete/Uninstall (`删除` / `卸载` / `注销`), or `[WARN:high-risk]` elements unless the user explicitly requested that exact action. When a task involves sending, sharing, paying, or deleting, pause and confirm with the user before the final irreversible tap unless explicitly instructed to complete it autonomously.
+3. **Accidentally opened a ShareSheet or wrong app? Back out immediately**: If `inspect` reports `FOCUS_WARNING` (`ChooserActivity` / `ResolverActivity`) or you unexpectedly see a "Share to / 分享到 / QQ / WeChat" sheet when not performing a share task, **do NOT tap anywhere on the popup to dismiss it** (recent contacts or quick-share icons sit right where close/back gestures miss). Immediately run:
+   ```bash
+   python scripts/adb_ctrl.py key back
+   ```
+   and re-run `inspect` to confirm you are back in the intended app.
+4. **Built-in script guardrails & `--force`**: `tap-id` / `tap-match` automatically block clicks if the foreground window changed since the last `inspect` (popup/ad race protection), if a System ShareSheet is active, or if the element is tagged `[WARN:high-risk]`. **Never pass `--force` blindly** — only use `--force` after verifying the screen and confirming the user explicitly asked for that specific action.
+
 ## Standard Perception-Action Loop
 
 1. **Environment check**:
@@ -16,16 +27,16 @@ Use `scripts/adb_ctrl.py` inside this skill folder instead of raw `adb shell inp
    python scripts/adb_ctrl.py doctor
    ```
 
-2. **Inspect screen (UI tree + automatic OCR fallback + pixel grid)**:
+2. **Inspect screen (foreground focus + UI tree + OCR fallback + pixel grid)**:
    ```bash
    python scripts/adb_ctrl.py inspect
    ```
+   - Prints `FOCUS: <pkg>/<activity>` and flags `[WARN:high-risk]` on sensitive elements.
    - Automatically runs local `RapidOCR` (if installed via `requirements-ocr.txt`) when `uiautomator` returns 0 elements (e.g. Winlator/Wine, games, Flutter/WebView).
    - Automatically overlays a semi-transparent pixel coordinate grid onto `som.png` when no elements are detected; pass `--grid` to always overlay it, or `--ocr` to combine UI XML + OCR.
-   - Outputs `SOM: .../som.png`, `RAW: .../raw.png`, and a numbered `[id]` element table with exact `center=(x,y)` and `bounds`.
 
 3. **Precise clicking, double-tap, long-press & two-finger right-click**:
-   - **By SoM / OCR ID** (supports `--double`, `--right`, `--long-press`):
+   - **By SoM / OCR ID** (supports `--double`, `--right`, `--long-press`, `--force`):
      ```bash
      python scripts/adb_ctrl.py tap-id 12
      python scripts/adb_ctrl.py tap-id 12 --double
