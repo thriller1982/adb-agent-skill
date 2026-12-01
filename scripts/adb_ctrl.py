@@ -1,7 +1,9 @@
 """ADB Agent Skill Controller:
-1. Precise UI clicking via UIAutomator XML tree + Set-of-Mark (SoM) annotated screenshots + Grid crop zoom.
-2. Full UTF-8 / Chinese / Emoji text typing via bundled scrcpy-server 3.1 control socket (zero APK install),
-   with optional ADBKeyboard and `adb shell input` fallbacks.
+1. Precise UI clicking via UIAutomator XML tree, optional offline OCR, Set-of-Mark (SoM)
+   annotated screenshots, whole-screen semi-transparent pixel grid, and grid crop zoom.
+2. Fast scrcpy-server 3.1 touch & text injection (zero APK install):
+   - UTF-8 / Chinese / Emoji typing without switching mobile IMEs
+   - Sub-60ms double-tap, long-press, multi-point rapid tapping, and two-finger right-click.
 """
 
 from __future__ import annotations
@@ -26,6 +28,8 @@ from typing import Any
 BUNDLED_SCRCPY_SERVER = Path(__file__).resolve().parent.parent / "assets" / "scrcpy-server"
 STATE_DIR = Path(tempfile.gettempdir()) / "adb_agent_skill"
 BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
+DISPLAY_REAL_RE = re.compile(r"mOverrideDisplayInfo=DisplayInfo\{.*?real\s+(\d+)\s+x\s+(\d+)")
+BASE_REAL_RE = re.compile(r"mBaseDisplayInfo=DisplayInfo\{.*?real\s+(\d+)\s+x\s+(\d+)")
 
 KEY_ALIASES: dict[str, int] = {
     "home": 3,
@@ -151,8 +155,22 @@ def _require_pil():
     except ImportError as exc:
         req = Path(__file__).resolve().parent.parent / "requirements.txt"
         raise RuntimeError(
-            f'Pillow is required for SoM/crop image rendering. Install via: pip install -r "{req}"'
+            f'Pillow is required for SoM/grid/crop rendering. Install via: pip install -r "{req}"'
         ) from exc
+
+
+def _try_load_ocr():
+    """Return ('v1'|'v2', RapidOCR_instance) or None if no OCR package is installed."""
+    try:
+        from rapidocr_onnxruntime import RapidOCR
+        return ("v1", RapidOCR())
+    except ImportError:
+        pass
+    try:
+        from rapidocr import RapidOCR
+        return ("v2", RapidOCR())
+    except ImportError:
+        return None
 
 
 def _png_size(png_path: Path) -> tuple[int, int]:
@@ -217,6 +235,15 @@ class AdbClient:
     def shell(self, *args: str, text: bool = True, check: bool = True, timeout: int = 20) -> str:
         res = self.run("shell", *args, text=text, check=check, timeout=timeout)
         return res.stdout.strip() if text else ""
+
+    def screen_size(self) -> tuple[int, int]:
+        """Fast lookup of active display width x height (accounts for rotation & wm override)."""
+        out = self.shell("dumpsys", "display", check=False, timeout=10)
+        m = DISPLAY_REAL_RE.search(out) or BASE_REAL_RE.search(out)
+        if m:
+            return int(m.group(1)), int(m.group(2))
+        raw_path, _, _, _ = _state_paths(self.serial)
+        return self.screencap(raw_path)
 
     def screencap(self, out_path: Path) -> tuple[int, int]:
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -293,6 +320,7 @@ def parse_ui_elements(xml_path: Path, screen_w: int, screen_h: int) -> list[dict
             continue
 
         raw_items.append({
+            "source": "ui",
             "bounds": [x1, y1, x2, y2],
             "center": [(x1 + x2) // 2, (y1 + y2) // 2],
             "class": cls,
@@ -326,9 +354,96 @@ def parse_ui_elements(xml_path: Path, screen_w: int, screen_h: int) -> list[dict
     return elements
 
 
-def render_som_image(raw_path: Path, som_path: Path, elements: list[dict[str, Any]]) -> None:
+def detect_ocr_elements(image_path: Path, start_id: int = 1, min_score: float = 0.45) -> list[dict[str, Any]]:
+    """Run local RapidOCR on screenshot and return standardized element dicts."""
+    loaded = _try_load_ocr()
+    if loaded is None:
+        req = Path(__file__).resolve().parent.parent / "requirements-ocr.txt"
+        raise RuntimeError(
+            f'RapidOCR is not installed. Install optional OCR support via: pip install -r "{req}"'
+        )
+    api_ver, engine = loaded
+    elements: list[dict[str, Any]] = []
+
+    if api_ver == "v1":
+        res, _ = engine(str(image_path))
+        rows = [(box, txt, float(sc)) for box, txt, sc in (res or [])]
+    else:
+        out = engine(str(image_path))
+        boxes = getattr(out, "boxes", None) or []
+        txts = getattr(out, "txts", None) or []
+        scores = getattr(out, "scores", None) or []
+        rows = [(b, t, float(s)) for b, t, s in zip(boxes, txts, scores)]
+
+    idx = start_id
+    for box, txt, score in rows:
+        txt = (txt or "").strip()
+        if not txt or score < min_score:
+            continue
+        xs = [int(round(p[0])) for p in box]
+        ys = [int(round(p[1])) for p in box]
+        x1, y1, x2, y2 = min(xs), min(ys), max(xs), max(ys)
+        if x2 <= x1 or y2 <= y1:
+            continue
+        elements.append({
+            "id": idx,
+            "source": "ocr",
+            "bounds": [x1, y1, x2, y2],
+            "center": [(x1 + x2) // 2, (y1 + y2) // 2],
+            "class": f"OCR({score:.2f})",
+            "text": txt,
+            "desc": "",
+            "resource_id": "",
+            "clickable": True,
+            "editable": False,
+            "scrollable": False,
+        })
+        idx += 1
+    return elements
+
+
+def draw_coordinate_grid(base_im, major_step: int = 200, minor_step: int = 100):
+    """Overlay a semi-transparent pixel coordinate grid onto an Image without altering raw.png."""
     Image, ImageDraw, _ = _require_pil()
-    with Image.open(raw_path).convert("RGB") as im:
+    rgba = base_im.convert("RGBA")
+    overlay = Image.new("RGBA", rgba.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    font = _load_font(15)
+    w, h = rgba.size
+
+    for x in range(minor_step, w, minor_step):
+        is_major = (x % major_step == 0)
+        color = (255, 60, 60, 120) if is_major else (0, 210, 255, 55)
+        draw.line([(x, 0), (x, h)], fill=color, width=2 if is_major else 1)
+        if is_major:
+            label = str(x)
+            tb = draw.textbbox((0, 0), label, font=font)
+            tw, th = tb[2] - tb[0], tb[3] - tb[1]
+            lx = min(w - tw - 8, x + 3)
+            for ly in (3, max(3, h - th - 9)):
+                draw.rectangle([lx, ly, lx + tw + 6, ly + th + 6], fill=(0, 0, 0, 175))
+                draw.text((lx + 3, ly + 3 - tb[1]), label, fill=(255, 255, 0, 240), font=font)
+
+    for y in range(minor_step, h, minor_step):
+        is_major = (y % major_step == 0)
+        color = (255, 60, 60, 120) if is_major else (0, 210, 255, 55)
+        draw.line([(0, y), (w, y)], fill=color, width=2 if is_major else 1)
+        if is_major:
+            label = str(y)
+            tb = draw.textbbox((0, 0), label, font=font)
+            tw, th = tb[2] - tb[0], tb[3] - tb[1]
+            ly = min(h - th - 8, y + 3)
+            for lx in (3, max(3, w - tw - 9)):
+                draw.rectangle([lx, ly, lx + tw + 6, ly + th + 6], fill=(0, 0, 0, 175))
+                draw.text((lx + 3, ly + 3 - tb[1]), label, fill=(255, 255, 0, 240), font=font)
+
+    return Image.alpha_composite(rgba, overlay).convert("RGB")
+
+
+def render_som_image(raw_path: Path, som_path: Path, elements: list[dict[str, Any]], with_grid: bool = False) -> None:
+    Image, ImageDraw, _ = _require_pil()
+    with Image.open(raw_path).convert("RGB") as opened:
+        im = draw_coordinate_grid(opened) if with_grid else opened.copy()
         draw = ImageDraw.Draw(im)
         font = _load_font(20)
         for el in elements:
@@ -404,30 +519,40 @@ def _ensure_scrcpy_jar(client: AdbClient, server_path: str) -> str:
     return remote_jar
 
 
-def inject_text_scrcpy(client: AdbClient, text: str, paste: bool = True, server_path: str | None = None) -> None:
-    srv_path = find_scrcpy_server(client.adb, server_path)
-    remote_jar = _ensure_scrcpy_jar(client, srv_path)
-    # scrcpy Options.parse uses Java Integer.parseInt(scid, 16), so scid must fit in signed 31-bit int.
-    scid = f"{secrets.randbelow(0x7FFFFFFF):08x}"
+class ScrcpyControlSession:
+    """Short-lived scrcpy-server 3.1 control socket for low-latency touch & clipboard actions."""
 
-    cmd = [
-        *client._base_cmd(),
-        "shell",
-        (
-            f"CLASSPATH={remote_jar} app_process / com.genymobile.scrcpy.Server 3.1 "
-            f"scid={scid} tunnel_forward=true video=false audio=false control=true "
-            f"cleanup=false log_level=error"
-        ),
-    ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    local_port: str | None = None
-    try:
+    ACTION_DOWN = 0
+    ACTION_UP = 1
+    ACTION_MOVE = 2
+
+    def __init__(self, client: AdbClient, server_path: str | None = None):
+        self.client = client
+        self.server_path = find_scrcpy_server(client.adb, server_path)
+        self.proc: subprocess.Popen | None = None
+        self.local_port: str | None = None
+        self.sock: socket.socket | None = None
+        self._seq = 1
+
+    def __enter__(self) -> ScrcpyControlSession:
+        remote_jar = _ensure_scrcpy_jar(self.client, self.server_path)
+        scid = f"{secrets.randbelow(0x7FFFFFFF):08x}"
+        cmd = [
+            *self.client._base_cmd(),
+            "shell",
+            (
+                f"CLASSPATH={remote_jar} app_process / com.genymobile.scrcpy.Server 3.1 "
+                f"scid={scid} tunnel_forward=true video=false audio=false control=true "
+                f"cleanup=false log_level=error"
+            ),
+        ]
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         ready = False
         for _ in range(40):
-            if proc.poll() is not None:
-                out = proc.stdout.read().decode(errors="replace") if proc.stdout else ""
+            if self.proc.poll() is not None:
+                out = self.proc.stdout.read().decode(errors="replace") if self.proc.stdout else ""
                 raise RuntimeError(f"scrcpy-server exited prematurely: {out}")
-            unix_out = client.shell("grep", f"scrcpy_{scid}", "/proc/net/unix", check=False)
+            unix_out = self.client.shell("grep", f"scrcpy_{scid}", "/proc/net/unix", check=False)
             if scid in unix_out:
                 ready = True
                 break
@@ -435,48 +560,138 @@ def inject_text_scrcpy(client: AdbClient, text: str, paste: bool = True, server_
         if not ready:
             raise TimeoutError("Timed out waiting for scrcpy-server socket.")
 
-        fwd = client.run("forward", "tcp:0", f"localabstract:scrcpy_{scid}")
-        local_port = fwd.stdout.strip()
-        port_num = int(local_port)
+        fwd = self.client.run("forward", "tcp:0", f"localabstract:scrcpy_{scid}")
+        self.local_port = fwd.stdout.strip()
+        self.sock = socket.create_connection(("127.0.0.1", int(self.local_port)), timeout=5)
+        self.sock.settimeout(3.0)
+        # scrcpy 3.1 handshake: 1-byte dummy + 64-byte device name
+        _recv_exact(self.sock, 65)
+        return self
 
-        with socket.create_connection(("127.0.0.1", port_num), timeout=5) as sock:
-            sock.settimeout(3.0)
-            # scrcpy 3.1 handshake: 1-byte dummy + 64-byte device name
-            _recv_exact(sock, 65)
-
-            seq = 1
-            payload = text.encode("utf-8")
-            # ControlMessage.TYPE_SET_CLIPBOARD = 9
-            msg = struct.pack("!BQ?I", 9, seq, paste, len(payload)) + payload
-            sock.sendall(msg)
-
-            deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline:
-                msg_type = _recv_exact(sock, 1)[0]
-                if msg_type == 1:
-                    ack_seq = struct.unpack("!Q", _recv_exact(sock, 8))[0]
-                    if ack_seq == seq:
-                        break
-                elif msg_type == 0:
-                    clip_len = struct.unpack("!I", _recv_exact(sock, 4))[0]
-                    if clip_len > 0:
-                        _recv_exact(sock, clip_len)
-                elif msg_type == 2:
-                    _, data_len = struct.unpack("!HH", _recv_exact(sock, 4))
-                    if data_len > 0:
-                        _recv_exact(sock, data_len)
-                else:
-                    break
-            time.sleep(0.15)
-    finally:
-        if local_port:
-            client.run("forward", "--remove", f"tcp:{local_port}", check=False)
-        if proc.poll() is None:
-            proc.terminate()
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self.sock is not None:
             try:
-                proc.wait(timeout=2)
+                self.sock.close()
+            except OSError:
+                pass
+        if self.local_port:
+            self.client.run("forward", "--remove", f"tcp:{self.local_port}", check=False)
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                self.proc.kill()
+
+    def set_clipboard(self, text: str, paste: bool = True) -> None:
+        assert self.sock is not None
+        seq = self._seq
+        self._seq += 1
+        payload = text.encode("utf-8")
+        msg = struct.pack("!BQ?I", 9, seq, paste, len(payload)) + payload
+        self.sock.sendall(msg)
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            msg_type = _recv_exact(self.sock, 1)[0]
+            if msg_type == 1:
+                ack_seq = struct.unpack("!Q", _recv_exact(self.sock, 8))[0]
+                if ack_seq == seq:
+                    break
+            elif msg_type == 0:
+                clip_len = struct.unpack("!I", _recv_exact(self.sock, 4))[0]
+                if clip_len > 0:
+                    _recv_exact(self.sock, clip_len)
+            elif msg_type == 2:
+                _, data_len = struct.unpack("!HH", _recv_exact(self.sock, 4))
+                if data_len > 0:
+                    _recv_exact(self.sock, data_len)
+            else:
+                break
+        time.sleep(0.15)
+
+    def inject_touch(
+        self,
+        action: int,
+        pointer_id: int,
+        x: int,
+        y: int,
+        width: int,
+        height: int,
+        pressure: int | None = None,
+    ) -> None:
+        assert self.sock is not None
+        cx = max(0, min(width - 1, int(x)))
+        cy = max(0, min(height - 1, int(y)))
+        if pressure is None:
+            pressure = 0 if action == self.ACTION_UP else 0xFFFF
+        pkt = struct.pack("!BBqiiHHHII", 2, action, pointer_id, cx, cy, width, height, pressure, 0, 0)
+        self.sock.sendall(pkt)
+
+    def tap(self, x: int, y: int, width: int, height: int, hold_ms: int = 30) -> None:
+        self.inject_touch(self.ACTION_DOWN, 0, x, y, width, height)
+        time.sleep(max(0.01, hold_ms / 1000.0))
+        self.inject_touch(self.ACTION_UP, 0, x, y, width, height)
+
+    def double_tap(self, x: int, y: int, width: int, height: int, interval_ms: int = 60, hold_ms: int = 25) -> None:
+        self.tap(x, y, width, height, hold_ms=hold_ms)
+        time.sleep(max(0.01, interval_ms / 1000.0))
+        self.tap(x, y, width, height, hold_ms=hold_ms)
+
+    def long_press(self, x: int, y: int, width: int, height: int, duration_ms: int = 650) -> None:
+        self.inject_touch(self.ACTION_DOWN, 0, x, y, width, height)
+        time.sleep(max(0.1, duration_ms / 1000.0))
+        self.inject_touch(self.ACTION_UP, 0, x, y, width, height)
+
+    def multi_tap(
+        self,
+        points: list[tuple[int, int]],
+        width: int,
+        height: int,
+        interval_ms: int = 60,
+        repeat: int = 1,
+        hold_ms: int = 25,
+    ) -> None:
+        total = len(points) * repeat
+        done = 0
+        for _ in range(repeat):
+            for px, py in points:
+                self.tap(px, py, width, height, hold_ms=hold_ms)
+                done += 1
+                if done < total:
+                    time.sleep(max(0.01, interval_ms / 1000.0))
+
+    def two_finger_tap(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        width: int,
+        height: int,
+        hold_ms: int = 70,
+        mode: str = "simultaneous",
+    ) -> None:
+        if mode == "hold-tap":
+            self.inject_touch(self.ACTION_DOWN, 0, x1, y1, width, height)
+            time.sleep(0.04)
+            self.inject_touch(self.ACTION_DOWN, 1, x2, y2, width, height)
+            time.sleep(max(0.02, hold_ms / 1000.0))
+            self.inject_touch(self.ACTION_UP, 1, x2, y2, width, height)
+            time.sleep(0.03)
+            self.inject_touch(self.ACTION_UP, 0, x1, y1, width, height)
+        else:
+            self.inject_touch(self.ACTION_DOWN, 0, x1, y1, width, height)
+            self.inject_touch(self.ACTION_DOWN, 1, x2, y2, width, height)
+            time.sleep(max(0.02, hold_ms / 1000.0))
+            self.inject_touch(self.ACTION_UP, 1, x2, y2, width, height)
+            self.inject_touch(self.ACTION_UP, 0, x1, y1, width, height)
+        time.sleep(0.08)
+
+
+def inject_text_scrcpy(client: AdbClient, text: str, paste: bool = True, server_path: str | None = None) -> None:
+    with ScrcpyControlSession(client, server_path) as ctrl:
+        ctrl.set_clipboard(text, paste=paste)
 
 
 def inject_text_adbkeyboard(client: AdbClient, text: str) -> bool:
@@ -540,6 +755,52 @@ def _load_state(serial: str) -> dict[str, Any]:
     return json.loads(state_path.read_text(encoding="utf-8"))
 
 
+def _resolve_point(client: AdbClient, x: float, y: float, norm: bool, screen: tuple[int, int] | None = None) -> tuple[int, int, int, int]:
+    w, h = screen or client.screen_size()
+    if norm:
+        return round(x / 1000.0 * w), round(y / 1000.0 * h), w, h
+    return round(x), round(y), w, h
+
+
+def _auto_second_finger(x: int, y: int, w: int, h: int, offset: int = 80) -> tuple[int, int]:
+    """Pick a safe second-finger point inside screen bounds, avoiding edge-gesture zones."""
+    margin = 48
+    if x + offset <= w - margin:
+        x2 = x + offset
+    elif x - offset >= margin:
+        x2 = x - offset
+    else:
+        x2 = max(margin, min(w - margin, x + (offset if x < w // 2 else -offset)))
+    return x2, max(margin, min(h - margin, y))
+
+
+def _execute_point_action(
+    client: AdbClient,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    args: argparse.Namespace,
+    label: str = "",
+) -> None:
+    if getattr(args, "right", False):
+        x2, y2 = _auto_second_finger(x, y, w, h)
+        with ScrcpyControlSession(client, args.scrcpy_server) as ctrl:
+            ctrl.two_finger_tap(x, y, x2, y2, w, h, hold_ms=args.hold, mode=args.right_mode)
+        print(f"Two-finger right-click {label}at ({x}, {y}) + ({x2}, {y2}) [{args.right_mode}]")
+    elif getattr(args, "double", False):
+        with ScrcpyControlSession(client, args.scrcpy_server) as ctrl:
+            ctrl.double_tap(x, y, w, h, interval_ms=args.interval, hold_ms=args.hold)
+        print(f"Double-tapped {label}at ({x}, {y}) (interval={args.interval}ms)")
+    elif getattr(args, "long_press", False):
+        with ScrcpyControlSession(client, args.scrcpy_server) as ctrl:
+            ctrl.long_press(x, y, w, h, duration_ms=args.duration)
+        print(f"Long-pressed {label}at ({x}, {y}) ({args.duration}ms)")
+    else:
+        client.tap(x, y)
+        print(f"Tapped {label}at ({x}, {y})")
+
+
 def cmd_doctor(args: argparse.Namespace) -> None:
     adb_path = find_adb(args.adb)
     print(f"ADB: {adb_path}")
@@ -555,14 +816,22 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     except Exception as exc:
         print(f"PILLOW: MISSING ({exc})")
 
+    ocr_loaded = _try_load_ocr()
+    if ocr_loaded:
+        print(f"OCR: RapidOCR ({ocr_loaded[0]}) OK")
+    else:
+        req_ocr = Path(__file__).resolve().parent.parent / "requirements-ocr.txt"
+        print(f'OCR: NOT_INSTALLED (optional, install via: pip install -r "{req_ocr}")')
+
     try:
         client = AdbClient(adb_path, args.serial)
         model = client.shell("getprop", "ro.product.model", check=False)
         android_ver = client.shell("getprop", "ro.build.version.release", check=False)
         wm_size = " | ".join(client.shell("wm", "size", check=False).splitlines())
+        active_w, active_h = client.screen_size()
         imes = client.shell("ime", "list", "-s", check=False).splitlines()
         print(f"DEVICE: {client.serial} ({model}, Android {android_ver})")
-        print(f"SCREEN: {wm_size}")
+        print(f"SCREEN: {wm_size} | Active: {active_w}x{active_h}")
         print(f"IMES: {', '.join(imes) if imes else 'none'}")
     except Exception as exc:
         print(f"DEVICE: NOT_CONNECTED ({exc})")
@@ -583,14 +852,29 @@ def cmd_inspect(client: AdbClient, args: argparse.Namespace) -> None:
             xml_ok = False
             xml_err = str(exc)
 
+    ocr_note = ""
+    should_run_ocr = args.ocr or (not args.no_ocr and len(elements) == 0)
+    if should_run_ocr:
+        if _try_load_ocr() is not None:
+            try:
+                ocr_elems = detect_ocr_elements(raw_path, start_id=len(elements) + 1)
+                elements.extend(ocr_elems)
+                if ocr_elems:
+                    ocr_note = f"OCR added {len(ocr_elems)} elements"
+            except Exception as exc:
+                ocr_note = f"OCR failed: {exc}"
+        elif args.ocr:
+            req_ocr = Path(__file__).resolve().parent.parent / "requirements-ocr.txt"
+            raise RuntimeError(f'RapidOCR not installed. Run: pip install -r "{req_ocr}"')
+        elif len(elements) == 0:
+            ocr_note = "No UI XML elements found; install rapidocr-onnxruntime for OCR fallback."
+
+    use_grid = args.grid or (len(elements) == 0)
     som_warning = ""
-    if elements:
-        try:
-            render_som_image(raw_path, som_path, elements)
-        except Exception as exc:
-            som_warning = str(exc)
-            shutil.copyfile(raw_path, som_path)
-    else:
+    try:
+        render_som_image(raw_path, som_path, elements, with_grid=use_grid)
+    except Exception as exc:
+        som_warning = str(exc)
         shutil.copyfile(raw_path, som_path)
 
     state = {
@@ -603,16 +887,19 @@ def cmd_inspect(client: AdbClient, args: argparse.Namespace) -> None:
     }
     state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    print(f"DEVICE: {client.serial}  SIZE: {w}x{h}")
+    print(f"DEVICE: {client.serial}  SIZE: {w}x{h}  GRID: {'ON' if use_grid else 'OFF'}")
     print(f"RAW: {raw_path}")
     print(f"SOM: {som_path}")
     if not xml_ok:
         print(f"UI_XML_WARNING: {xml_err}")
+    if ocr_note:
+        print(f"OCR_INFO: {ocr_note}")
     if som_warning:
         print(f"SOM_WARNING: {som_warning}")
     print(f"ELEMENTS ({len(elements)}):")
     for el in elements:
-        parts = [f"[{el['id']}]", el["class"]]
+        src_tag = "[OCR]" if el.get("source") == "ocr" else ""
+        parts = [f"[{el['id']}]", f"{el['class']}{src_tag}"]
         if el["text"]:
             parts.append(f'text={json.dumps(el["text"], ensure_ascii=False)}')
         if el["desc"]:
@@ -638,48 +925,98 @@ def cmd_tap_id(client: AdbClient, args: argparse.Namespace) -> None:
     target = next((e for e in state["elements"] if e["id"] == args.element_id), None)
     if not target:
         raise ValueError(f"Element id [{args.element_id}] not found in last inspect state.")
-    cx, cy = target["center"]
-    cx += args.offset_x
-    cy += args.offset_y
-    client.tap(cx, cy)
-    print(f"Tapped [{args.element_id}] at ({cx}, {cy}) text={target['text']!r} desc={target['desc']!r}")
+    cx = target["center"][0] + args.offset_x
+    cy = target["center"][1] + args.offset_y
+    w, h = int(state["width"]), int(state["height"])
+    label = f"[{args.element_id}] (text={target['text']!r}) "
+    _execute_point_action(client, cx, cy, w, h, args, label=label)
 
 
 def cmd_tap_match(client: AdbClient, args: argparse.Namespace) -> None:
     raw_path, _, xml_path, _ = _state_paths(client.serial)
     w, h = client.screencap(raw_path)
-    client.dump_ui_xml(xml_path)
-    elements = parse_ui_elements(xml_path, w, h)
+    elements: list[dict[str, Any]] = []
+    if not args.ocr:
+        try:
+            client.dump_ui_xml(xml_path)
+            elements = parse_ui_elements(xml_path, w, h)
+        except Exception:
+            elements = []
+
     q = args.query
     matches = [
         e for e in elements
         if (q in e["text"]) or (q in e["desc"]) or (q == e["resource_id"])
     ]
+    if not matches and _try_load_ocr() is not None:
+        ocr_elems = detect_ocr_elements(raw_path, start_id=len(elements) + 1)
+        matches = [e for e in ocr_elems if q.lower() in e["text"].lower()]
+
     if not matches:
-        raise ValueError(f"No UI element matching {q!r} found.")
+        raise ValueError(f"No UI or OCR element matching {q!r} found.")
     idx = min(args.index, len(matches) - 1)
     target = matches[idx]
     cx, cy = target["center"]
-    client.tap(cx, cy)
-    print(f"Tapped match #{idx} for {q!r} at ({cx}, {cy}) text={target['text']!r} desc={target['desc']!r}")
+    label = f"match #{idx} for {q!r} "
+    _execute_point_action(client, cx, cy, w, h, args, label=label)
 
 
 def cmd_tap(client: AdbClient, args: argparse.Namespace) -> None:
-    if args.norm:
-        raw_path, _, _, _ = _state_paths(client.serial)
-        w, h = client.screencap(raw_path)
-        x = round(args.x / 1000.0 * w)
-        y = round(args.y / 1000.0 * h)
-    else:
-        x, y = round(args.x), round(args.y)
+    x, y, _, _ = _resolve_point(client, args.x, args.y, args.norm)
     client.tap(x, y)
     print(f"Tapped ({x}, {y})")
 
 
+def cmd_double_tap(client: AdbClient, args: argparse.Namespace) -> None:
+    x, y, w, h = _resolve_point(client, args.x, args.y, args.norm)
+    with ScrcpyControlSession(client, args.scrcpy_server) as ctrl:
+        ctrl.double_tap(x, y, w, h, interval_ms=args.interval, hold_ms=args.hold)
+    print(f"Double-tapped ({x}, {y}) on {w}x{h} (interval={args.interval}ms)")
+
+
+def cmd_long_press(client: AdbClient, args: argparse.Namespace) -> None:
+    x, y, w, h = _resolve_point(client, args.x, args.y, args.norm)
+    with ScrcpyControlSession(client, args.scrcpy_server) as ctrl:
+        ctrl.long_press(x, y, w, h, duration_ms=args.duration)
+    print(f"Long-pressed ({x}, {y}) on {w}x{h} ({args.duration}ms)")
+
+
+def _parse_point_arg(token: str) -> tuple[float, float]:
+    parts = token.split(",")
+    if len(parts) != 2:
+        raise argparse.ArgumentTypeError(f"Expected point as x,y, got: {token!r}")
+    return float(parts[0]), float(parts[1])
+
+
+def cmd_multi_tap(client: AdbClient, args: argparse.Namespace) -> None:
+    w, h = client.screen_size()
+    resolved: list[tuple[int, int]] = []
+    for px, py in args.points:
+        rx, ry, _, _ = _resolve_point(client, px, py, args.norm, screen=(w, h))
+        resolved.append((rx, ry))
+    with ScrcpyControlSession(client, args.scrcpy_server) as ctrl:
+        ctrl.multi_tap(resolved, w, h, interval_ms=args.interval, repeat=args.repeat, hold_ms=args.hold)
+    print(f"Multi-tapped {len(resolved)} point(s) x{args.repeat} (interval={args.interval}ms): {resolved}")
+
+
+def cmd_right_click(client: AdbClient, args: argparse.Namespace) -> None:
+    w, h = client.screen_size()
+    x1, y1, _, _ = _resolve_point(client, args.x, args.y, args.norm, screen=(w, h))
+    if args.x2 is not None and args.y2 is not None:
+        x2, y2, _, _ = _resolve_point(client, args.x2, args.y2, args.norm, screen=(w, h))
+    elif args.x2 is not None or args.y2 is not None:
+        raise ValueError("Provide both x2 and y2, or omit both for automatic second-finger offset.")
+    else:
+        x2, y2 = _auto_second_finger(x1, y1, w, h, offset=args.offset)
+
+    with ScrcpyControlSession(client, args.scrcpy_server) as ctrl:
+        ctrl.two_finger_tap(x1, y1, x2, y2, w, h, hold_ms=args.hold, mode=args.mode)
+    print(f"Two-finger right-click ({x1}, {y1}) + ({x2}, {y2}) on {w}x{h} [mode={args.mode}, hold={args.hold}ms]")
+
+
 def cmd_swipe(client: AdbClient, args: argparse.Namespace) -> None:
+    w, h = client.screen_size() if args.norm else (0, 0)
     if args.norm:
-        raw_path, _, _, _ = _state_paths(client.serial)
-        w, h = client.screencap(raw_path)
         x1 = round(args.x1 / 1000.0 * w)
         y1 = round(args.y1 / 1000.0 * h)
         x2 = round(args.x2 / 1000.0 * w)
@@ -747,30 +1084,47 @@ def cmd_key(client: AdbClient, args: argparse.Namespace) -> None:
     print(f"Sent keyevent: {args.keycode}")
 
 
+def _add_point_action_flags(sp: argparse.ArgumentParser) -> None:
+    grp = sp.add_mutually_exclusive_group()
+    grp.add_argument("--double", action="store_true", help="Double-tap via scrcpy control socket")
+    grp.add_argument("--right", action="store_true", help="Two-finger simultaneous right-click via scrcpy")
+    grp.add_argument("--long-press", action="store_true", help="Long-press via scrcpy control socket")
+    sp.add_argument("--interval", type=int, default=60, help="Double-tap interval ms (default: 60)")
+    sp.add_argument("--hold", type=int, default=70, help="Hold ms for tap/two-finger (default: 70)")
+    sp.add_argument("--duration", type=int, default=650, help="Long-press duration ms (default: 650)")
+    sp.add_argument("--right-mode", choices=["simultaneous", "hold-tap"], default="simultaneous")
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="ADB Agent Skill: precise UI clicking & UTF-8 text control")
+    p = argparse.ArgumentParser(description="ADB Agent Skill: precise UI clicking, multi-touch & UTF-8 text control")
     p.add_argument("--adb", help="Explicit path to adb executable (or set ADB_PATH)")
     p.add_argument("-s", "--serial", help="Device serial")
     p.add_argument("--scrcpy-server", help="Explicit path to scrcpy-server (or set SCRCPY_SERVER_PATH)")
 
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sp_doc = sub.add_parser("doctor", help="Check adb, bundled scrcpy-server, Pillow, and connected device")
+    sp_doc = sub.add_parser("doctor", help="Check adb, bundled scrcpy-server, Pillow, OCR, and connected device")
     sp_doc.set_defaults(func=cmd_doctor)
 
-    sp_ins = sub.add_parser("inspect", help="Capture screen, dump UI XML, render SoM image & element table")
-    sp_ins.add_argument("--no-xml", action="store_true", help="Skip uiautomator dump (screenshot only)")
+    sp_ins = sub.add_parser("inspect", help="Capture screen, dump UI XML / OCR, render SoM & optional pixel grid")
+    sp_ins.add_argument("--no-xml", action="store_true", help="Skip uiautomator dump")
+    sp_ins.add_argument("--ocr", action="store_true", help="Force RapidOCR text detection (hybrid with UI XML)")
+    sp_ins.add_argument("--no-ocr", action="store_true", help="Disable automatic OCR fallback when XML is empty")
+    sp_ins.add_argument("--grid", action="store_true", help="Always overlay semi-transparent pixel coordinate grid")
     sp_ins.set_defaults(func=cmd_inspect)
 
-    sp_tid = sub.add_parser("tap-id", help="Tap element by [id] from last inspect")
+    sp_tid = sub.add_parser("tap-id", help="Tap/double-tap/right-click element [id] from last inspect")
     sp_tid.add_argument("element_id", type=int)
     sp_tid.add_argument("--offset-x", type=int, default=0)
     sp_tid.add_argument("--offset-y", type=int, default=0)
+    _add_point_action_flags(sp_tid)
     sp_tid.set_defaults(func=cmd_tap_id)
 
-    sp_tm = sub.add_parser("tap-match", help="Dump UI XML and tap element matching text/desc/id")
+    sp_tm = sub.add_parser("tap-match", help="Match UI XML or OCR element by text/desc/id and act on it")
     sp_tm.add_argument("query")
     sp_tm.add_argument("--index", type=int, default=0, help="Match index if multiple found")
+    sp_tm.add_argument("--ocr", action="store_true", help="Skip XML and match directly via RapidOCR")
+    _add_point_action_flags(sp_tm)
     sp_tm.set_defaults(func=cmd_tap_match)
 
     sp_tap = sub.add_parser("tap", help="Tap exact pixels or 0..1000 normalized coords")
@@ -778,6 +1132,44 @@ def build_parser() -> argparse.ArgumentParser:
     sp_tap.add_argument("y", type=float)
     sp_tap.add_argument("--norm", action="store_true", help="Interpret x,y as 0..1000 normalized coords")
     sp_tap.set_defaults(func=cmd_tap)
+
+    sp_dt = sub.add_parser("double-tap", help="Fast double-tap via scrcpy (works in Wine/emulators/games)")
+    sp_dt.add_argument("x", type=float)
+    sp_dt.add_argument("y", type=float)
+    sp_dt.add_argument("--norm", action="store_true")
+    sp_dt.add_argument("--interval", type=int, default=60, help="Gap between taps in ms (default: 60)")
+    sp_dt.add_argument("--hold", type=int, default=25, help="Touch hold duration per tap in ms (default: 25)")
+    sp_dt.set_defaults(func=cmd_double_tap)
+
+    sp_lp = sub.add_parser("long-press", help="Long-press via scrcpy control socket")
+    sp_lp.add_argument("x", type=float)
+    sp_lp.add_argument("y", type=float)
+    sp_lp.add_argument("--norm", action="store_true")
+    sp_lp.add_argument("--duration", type=int, default=650, help="Hold duration in ms (default: 650)")
+    sp_lp.set_defaults(func=cmd_long_press)
+
+    sp_mt = sub.add_parser("multi-tap", help="Rapid sequential tapping over one or more x,y points")
+    sp_mt.add_argument("points", nargs="+", type=_parse_point_arg, help="Points formatted as x,y")
+    sp_mt.add_argument("--norm", action="store_true")
+    sp_mt.add_argument("--interval", type=int, default=60, help="Delay between taps in ms (default: 60)")
+    sp_mt.add_argument("--repeat", type=int, default=1, help="Repeat count across the point list")
+    sp_mt.add_argument("--hold", type=int, default=25, help="Touch hold duration per tap in ms")
+    sp_mt.set_defaults(func=cmd_multi_tap)
+
+    sp_rc = sub.add_parser(
+        "right-click",
+        aliases=["two-finger-tap"],
+        help="Two-finger simultaneous tap for emulator/Wine right-click",
+    )
+    sp_rc.add_argument("x", type=float)
+    sp_rc.add_argument("y", type=float)
+    sp_rc.add_argument("x2", nargs="?", type=float, help="Optional 2nd finger X (auto-offset if omitted)")
+    sp_rc.add_argument("y2", nargs="?", type=float, help="Optional 2nd finger Y (auto-offset if omitted)")
+    sp_rc.add_argument("--norm", action="store_true")
+    sp_rc.add_argument("--offset", type=int, default=80, help="Auto-offset px for 2nd finger (default: 80)")
+    sp_rc.add_argument("--hold", type=int, default=70, help="Hold duration ms (default: 70)")
+    sp_rc.add_argument("--mode", choices=["simultaneous", "hold-tap"], default="simultaneous")
+    sp_rc.set_defaults(func=cmd_right_click)
 
     sp_sw = sub.add_parser("swipe", help="Swipe pixels or 0..1000 normalized coords")
     sp_sw.add_argument("x1", type=float)
