@@ -96,9 +96,10 @@ python scripts/adb_ctrl.py text "你好世界 Hello 123!" --clear --enter
 | 命令 | 说明 | 示例 |
 | :--- | :--- | :--- |
 | `doctor` | 检查 ADB、`scrcpy-server`、Pillow、OCR 与设备信息 | `python scripts/adb_ctrl.py doctor` |
-| `inspect` | 截屏 + 控件树 / OCR（`--xml-only`、`--ocr`、`--grid`） | `python scripts/adb_ctrl.py inspect --grid` |
+| `inspect` | 截屏 + 控件树 / OCR（`--xml-only`、`--no-xml`、`--ocr`、`--grid`） | `python scripts/adb_ctrl.py inspect --no-xml` |
 | `tap-id <id>` | 对 `[id]` 执行点击（支持 `--double`、`--right`、`--long-press`、`--strict`） | `python scripts/adb_ctrl.py tap-id 5 --double` |
-| `tap-match <query>` | 匹配控件或 OCR 文字并操作（支持 `--double`、`--right`、`--ocr`、`--strict`） | `python scripts/adb_ctrl.py tap-match "搜索"` |
+| `tap-match <query>` | 匹配控件或 OCR（支持 `--cached`、`--ocr`、`--double`、`--right`） | `python scripts/adb_ctrl.py tap-match "搜索" --cached` |
+| `chain <step> ...` | 单进程串联多步操作 + `wait` + `inspect`（复用连接大幅提速） | `python scripts/adb_ctrl.py chain "swipe 1000 500 880 419" "wait 0.3" "double-tap 1000 500"` |
 | `tap <x> <y>` | 单击像素坐标（`--norm` 使用 `0..1000` 归一化坐标） | `python scripts/adb_ctrl.py tap 500 300 --norm` |
 | `double-tap <x> <y>` | 走 `scrcpy` 毫秒级快速双击（`--interval 60`、`--norm`） | `python scripts/adb_ctrl.py double-tap 300 72` |
 | `long-press <x> <y>` | 走 `scrcpy` 长按（`--duration 650`、`--norm`） | `python scripts/adb_ctrl.py long-press 500 500` |

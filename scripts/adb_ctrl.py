@@ -14,6 +14,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import struct
@@ -749,6 +750,28 @@ class ScrcpyControlSession:
         time.sleep(max(0.1, duration_ms / 1000.0))
         self.inject_touch(self.ACTION_UP, 0, x, y, width, height)
 
+    def swipe(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        width: int,
+        height: int,
+        duration_ms: int = 300,
+        steps: int = 12,
+    ) -> None:
+        steps = max(2, steps)
+        dt = max(0.005, (duration_ms / 1000.0) / steps)
+        self.inject_touch(self.ACTION_DOWN, 0, x1, y1, width, height)
+        for i in range(1, steps + 1):
+            t = i / steps
+            ix = round(x1 + (x2 - x1) * t)
+            iy = round(y1 + (y2 - y1) * t)
+            time.sleep(dt)
+            self.inject_touch(self.ACTION_MOVE, 0, ix, iy, width, height)
+        self.inject_touch(self.ACTION_UP, 0, x2, y2, width, height)
+
     def multi_tap(
         self,
         points: list[tuple[int, int]],
@@ -1011,8 +1034,9 @@ def cmd_inspect(client: AdbClient, args: argparse.Namespace) -> None:
             xml_ok = False
             xml_err = str(exc)
 
+    xml_count = len(elements)
     ocr_note = ""
-    should_run_ocr = (not args.xml_only) and (args.ocr or (not args.no_ocr and len(elements) == 0))
+    should_run_ocr = (not args.xml_only) and (args.ocr or (not args.no_ocr and xml_count == 0))
     if should_run_ocr:
         if _try_load_ocr() is not None:
             try:
@@ -1025,10 +1049,11 @@ def cmd_inspect(client: AdbClient, args: argparse.Namespace) -> None:
         elif args.ocr:
             req_ocr = Path(__file__).resolve().parent.parent / "requirements-ocr.txt"
             raise RuntimeError(f'RapidOCR not installed. Run: pip install -r "{req_ocr}"')
-        elif len(elements) == 0:
+        elif xml_count == 0:
             ocr_note = "No UI XML elements found; install rapidocr-onnxruntime for OCR fallback."
 
-    use_grid = (not args.xml_only) and (args.grid or (len(elements) == 0))
+    # Keep pixel grid ON automatically on non-native screens (xml_count == 0), even when OCR finds text.
+    use_grid = (not args.xml_only) and (not args.no_grid) and (args.grid or (xml_count == 0))
     som_warning = ""
     if not args.xml_only:
         try:
@@ -1101,26 +1126,37 @@ def cmd_tap_id(client: AdbClient, args: argparse.Namespace) -> None:
 
 
 def cmd_tap_match(client: AdbClient, args: argparse.Namespace) -> None:
-    raw_path, _, xml_path, _ = _state_paths(client.serial)
-    focus = client.current_focus()
-    w, h = client.screen_size()
-    elements: list[dict[str, Any]] = []
-    if not args.ocr:
-        try:
-            client.dump_ui_xml(xml_path)
-            elements = parse_ui_elements(xml_path, w, h)
-        except Exception:
-            elements = []
-
     q = args.query
-    matches = [
-        e for e in elements
-        if (q in e["text"]) or (q in e["desc"]) or (q == e["resource_id"])
-    ]
-    if not matches and _try_load_ocr() is not None:
-        w, h = client.screencap(raw_path)
-        ocr_elems = detect_ocr_elements(raw_path, start_id=len(elements) + 1)
-        matches = [e for e in ocr_elems if q.lower() in e["text"].lower()]
+    if args.cached:
+        state = _load_state(client.serial)
+        focus = client.current_focus()
+        w, h = int(state["width"]), int(state["height"])
+        elements = state.get("elements", [])
+        matches = [
+            e for e in elements
+            if (q in e.get("text", "")) or (q in e.get("desc", "")) or (q == e.get("resource_id", ""))
+            or (e.get("source") == "ocr" and q.lower() in e.get("text", "").lower())
+        ]
+    else:
+        raw_path, _, xml_path, _ = _state_paths(client.serial)
+        focus = client.current_focus()
+        w, h = client.screen_size()
+        elements = []
+        if not args.ocr:
+            try:
+                client.dump_ui_xml(xml_path)
+                elements = parse_ui_elements(xml_path, w, h)
+            except Exception:
+                elements = []
+
+        matches = [
+            e for e in elements
+            if (q in e["text"]) or (q in e["desc"]) or (q == e["resource_id"])
+        ]
+        if not matches and _try_load_ocr() is not None:
+            w, h = client.screencap(raw_path)
+            ocr_elems = detect_ocr_elements(raw_path, start_id=len(elements) + 1)
+            matches = [e for e in ocr_elems if q.lower() in e["text"].lower()]
 
     if not matches:
         raise ValueError(f"No UI or OCR element matching {q!r} found.")
@@ -1255,6 +1291,76 @@ def cmd_key(client: AdbClient, args: argparse.Namespace) -> None:
     print(f"Sent keyevent: {args.keycode}")
 
 
+def cmd_chain(client: AdbClient, args: argparse.Namespace) -> None:
+    """Execute multiple actions in one process, reusing a single scrcpy control socket."""
+    parser = build_parser()
+    w, h = client.screen_size()
+    ctrl_session: ScrcpyControlSession | None = None
+
+    def get_ctrl() -> ScrcpyControlSession:
+        nonlocal ctrl_session
+        if ctrl_session is None:
+            ctrl_session = ScrcpyControlSession(client, args.scrcpy_server)
+            ctrl_session.__enter__()
+        return ctrl_session
+
+    try:
+        for raw_step in args.steps:
+            tokens = shlex.split(raw_step)
+            if not tokens:
+                continue
+            verb = tokens[0].lower()
+            if verb in ("wait", "sleep"):
+                sec = float(tokens[1]) if len(tokens) > 1 else 1.0
+                time.sleep(max(0.0, sec))
+                print(f"Waited {sec}s")
+                continue
+
+            sub_args = parser.parse_args(tokens)
+            sub_args.adb = args.adb
+            sub_args.serial = args.serial
+            sub_args.scrcpy_server = args.scrcpy_server
+
+            if verb == "tap":
+                x, y, w, h = _resolve_point(client, sub_args.x, sub_args.y, sub_args.norm, screen=(w, h))
+                get_ctrl().tap(x, y, w, h)
+                print(f"Tapped ({x}, {y}) via scrcpy")
+            elif verb == "double-tap":
+                x, y, w, h = _resolve_point(client, sub_args.x, sub_args.y, sub_args.norm, screen=(w, h))
+                get_ctrl().double_tap(x, y, w, h, interval_ms=sub_args.interval, hold_ms=sub_args.hold)
+                print(f"Double-tapped ({x}, {y}) (interval={sub_args.interval}ms)")
+            elif verb == "long-press":
+                x, y, w, h = _resolve_point(client, sub_args.x, sub_args.y, sub_args.norm, screen=(w, h))
+                get_ctrl().long_press(x, y, w, h, duration_ms=sub_args.duration)
+                print(f"Long-pressed ({x}, {y}) ({sub_args.duration}ms)")
+            elif verb in ("right-click", "two-finger-tap"):
+                x1, y1, w, h = _resolve_point(client, sub_args.x, sub_args.y, sub_args.norm, screen=(w, h))
+                if sub_args.x2 is not None and sub_args.y2 is not None:
+                    x2, y2, _, _ = _resolve_point(client, sub_args.x2, sub_args.y2, sub_args.norm, screen=(w, h))
+                else:
+                    x2, y2 = _auto_second_finger(x1, y1, w, h, offset=sub_args.offset)
+                get_ctrl().two_finger_tap(x1, y1, x2, y2, w, h, hold_ms=sub_args.hold, mode=sub_args.mode)
+                print(f"Two-finger right-click ({x1}, {y1}) + ({x2}, {y2})")
+            elif verb == "swipe":
+                x1, y1, w, h = _resolve_point(client, sub_args.x1, sub_args.y1, sub_args.norm, screen=(w, h))
+                x2, y2, _, _ = _resolve_point(client, sub_args.x2, sub_args.y2, sub_args.norm, screen=(w, h))
+                get_ctrl().swipe(x1, y1, x2, y2, w, h, duration_ms=sub_args.duration)
+                print(f"Swiped ({x1}, {y1}) -> ({x2}, {y2}) in {sub_args.duration}ms")
+            elif verb == "text" and sub_args.method in ("auto", "scrcpy") and not sub_args.clear:
+                get_ctrl().set_clipboard(sub_args.content, paste=True)
+                if sub_args.enter:
+                    time.sleep(0.15)
+                    client.keyevent("enter")
+                print(f"Typed {len(sub_args.content)} chars via scrcpy: {sub_args.content!r}")
+            else:
+                sub_args.func(client, sub_args)
+                if verb == "inspect":
+                    w, h = client.screen_size()
+    finally:
+        if ctrl_session is not None:
+            ctrl_session.__exit__(None, None, None)
+
+
 def _add_point_action_flags(sp: argparse.ArgumentParser) -> None:
     grp = sp.add_mutually_exclusive_group()
     grp.add_argument("--double", action="store_true", help="Double-tap via scrcpy control socket")
@@ -1293,6 +1399,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ins.add_argument("--ocr", action="store_true", help="Force RapidOCR text detection (hybrid with UI XML)")
     sp_ins.add_argument("--no-ocr", action="store_true", help="Disable automatic OCR fallback when XML is empty")
     sp_ins.add_argument("--grid", action="store_true", help="Always overlay semi-transparent pixel coordinate grid")
+    sp_ins.add_argument("--no-grid", action="store_true", help="Disable auto pixel grid when UI XML is empty")
     sp_ins.set_defaults(func=cmd_inspect)
 
     sp_tid = sub.add_parser("tap-id", help="Tap/double-tap/right-click element [id] from last inspect")
@@ -1306,6 +1413,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_tm.add_argument("query")
     sp_tm.add_argument("--index", type=int, default=0, help="Match index if multiple found")
     sp_tm.add_argument("--ocr", action="store_true", help="Skip XML and match directly via RapidOCR")
+    sp_tm.add_argument("--cached", action="store_true", help="Match from last inspect state.json without re-capturing")
     _add_point_action_flags(sp_tm)
     sp_tm.set_defaults(func=cmd_tap_match)
 
@@ -1380,6 +1488,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp_key = sub.add_parser("key", help="Send keyevent (e.g. back, home, enter, del, paste, 66)")
     sp_key.add_argument("keycode")
     sp_key.set_defaults(func=cmd_key)
+
+    sp_ch = sub.add_parser(
+        "chain",
+        help="Run multiple actions in one process (reuses scrcpy socket; supports 'wait <sec>')",
+    )
+    sp_ch.add_argument("steps", nargs="+", help="Quoted action strings, e.g. 'swipe 1000 500 880 419' 'wait 0.3' 'double-tap 1000 500'")
+    sp_ch.set_defaults(func=cmd_chain)
 
     return p
 

@@ -96,9 +96,10 @@ Subcommands:
 | Command | Description | Example |
 | :--- | :--- | :--- |
 | `doctor` | Check ADB, `scrcpy-server`, Pillow, OCR, and device info | `python scripts/adb_ctrl.py doctor` |
-| `inspect` | Screenshot + UI XML / OCR (`--xml-only`, `--ocr`, `--grid`) | `python scripts/adb_ctrl.py inspect --grid` |
+| `inspect` | Screenshot + UI XML / OCR (`--xml-only`, `--no-xml`, `--ocr`, `--grid`) | `python scripts/adb_ctrl.py inspect --no-xml` |
 | `tap-id <id>` | Act on `[id]` (`--double`, `--right`, `--long-press`, `--strict`) | `python scripts/adb_ctrl.py tap-id 5 --double` |
-| `tap-match <query>` | Match UI XML or OCR element (`--double`, `--right`, `--ocr`, `--strict`) | `python scripts/adb_ctrl.py tap-match "Search"` |
+| `tap-match <query>` | Match UI XML or OCR (`--cached`, `--ocr`, `--double`, `--right`) | `python scripts/adb_ctrl.py tap-match "Search" --cached` |
+| `chain <step> ...` | Run multiple actions + `wait` + `inspect` in one process | `python scripts/adb_ctrl.py chain "swipe 1000 500 880 419" "wait 0.3" "double-tap 1000 500"` |
 | `tap <x> <y>` | Single tap (`--norm` for `0..1000`) | `python scripts/adb_ctrl.py tap 500 300 --norm` |
 | `double-tap <x> <y>` | Fast `scrcpy` double-tap (`--interval 60`, `--norm`) | `python scripts/adb_ctrl.py double-tap 300 72` |
 | `long-press <x> <y>` | Long-press via `scrcpy` (`--duration 650`, `--norm`) | `python scripts/adb_ctrl.py long-press 500 500` |

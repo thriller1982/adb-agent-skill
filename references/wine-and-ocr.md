@@ -2,26 +2,33 @@
 
 Use this guide when `uiautomator dump` returns `0` elements (e.g. Winlator `XServerDisplayActivity`, SurfaceView games, Flutter/Canvas apps).
 
-## 1. Screen Inspection (`--grid`, OCR, `crop`)
+## 1. Fast Inspection (`--no-xml`, Auto-Grid, `crop`)
 
-- `inspect` automatically falls back to `RapidOCR` (if `requirements-ocr.txt` is installed) and overlays a semi-transparent pixel coordinate grid onto `som.png` whenever `0` elements are detected.
-- Pass `--grid` to force the pixel ruler even when OCR finds some text (useful for locating unlabeled icons alongside text):
+- Pass `--no-xml` on Winlator/games to skip pointless `uiautomator dump` retries:
   ```bash
-  python scripts/adb_ctrl.py inspect --grid
+  python scripts/adb_ctrl.py inspect --no-xml
   ```
+- Whenever UI XML has `0` elements, `inspect` **automatically** keeps the semi-transparent pixel coordinate grid **ON** on `som.png` (even when RapidOCR finds text elements), so you can read both OCR `[id]` boxes and cursor/icon pixel offsets at a glance. Pass `--no-grid` to disable.
 - For tiny icons (e.g. 16x16 toolbar buttons), crop and zoom with a fine grid before clicking:
   ```bash
   python scripts/adb_ctrl.py crop 0 0 1000 350 --norm
   ```
 
-## 2. Fast Multi-Touch & Wine Interactions
+## 2. Winlator Trackpad Mode vs. Touchscreen Mode (`chain` Workflow)
+
+- **Touchscreen mode**: Tapping `(x, y)` clicks directly at `(x, y)`. Use `tap-match "D:" --cached --double` or `double-tap x y`.
+- **Relative Trackpad mode (Winlator default)**: Tapping `(x, y)` clicks at the **current Wine cursor position** without moving the cursor!
+  1. Read the Wine cursor position and target pixel position from the grid on `som.png`.
+  2. Bundle relative `swipe` + `double-tap` + re-`inspect` into **one `chain` call** (reuses a single `scrcpy` socket and takes only a few seconds):
+     ```bash
+     python scripts/adb_ctrl.py chain "swipe 1000 500 880 419" "wait 0.3" "double-tap 1000 500" "wait 2" "inspect --no-xml"
+     ```
+
+## 3. Fast Multi-Touch Interactions
 
 All commands below use `ScrcpyControlSession` (`scrcpy-server` v3.1) for millisecond-accurate timing:
 
-- **Double-click (`double-tap`)**: `adb shell input tap` takes ~300–800ms per call, exceeding Wine/Android double-click thresholds (`300–500ms`). Use:
-  ```bash
-  python scripts/adb_ctrl.py double-tap 300 72 --interval 60
-  ```
+- **Double-click (`double-tap`)**: `adb shell input tap` takes ~300–800ms per call, exceeding Wine/Android double-click thresholds (`300–500ms`). Use `double-tap x y --interval 60`.
 - **Two-finger right-click (`right-click` / `two-finger-tap`)**: Simulates simultaneous two-finger touch (`pointerId=0` + `pointerId=1`):
   ```bash
   python scripts/adb_ctrl.py right-click 500 500                    # auto-offsets 2nd finger (+80px inside screen)
@@ -31,8 +38,3 @@ All commands below use `ScrcpyControlSession` (`scrcpy-server` v3.1) for millise
   ```bash
   python scripts/adb_ctrl.py multi-tap 100,200 300,400 --interval 60 --repeat 3
   ```
-
-## 3. Winlator Touchpad vs. Touchscreen Mode Gotcha
-
-- In Winlator's **Relative Touchpad** mode, tapping `(x, y)` clicks at the **current Wine cursor position** rather than warping the cursor to `(x, y)`.
-- Switch Winlator container input to **Touchscreen** mode for absolute `tap` / `double-tap` / `tap-id`, or `swipe` from the current cursor position to move the pointer first.
