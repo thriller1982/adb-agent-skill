@@ -1,75 +1,50 @@
 ---
 name: adb-agent-skill
-description: Control ADB-connected Android phones and emulators (including Wine/Winlator/games) with pixel-accurate Set-of-Mark (SoM) UI clicking, optional offline OCR, semi-transparent pixel grids, grid crop zoom, fast double-tap/multi-tap, two-finger right-click, and full UTF-8/Chinese/Emoji text input via bundled scrcpy-server. Use whenever controlling an Android device via ADB, clicking UI elements accurately, reading screen layout, or typing non-ASCII text on a phone.
+description: Control ADB-connected Android phones and emulators (including Wine/Winlator/games) with pixel-accurate Set-of-Mark (SoM) clicking, optional offline OCR, pixel coordinate grids, fast double-tap/multi-tap, two-finger right-click, UTF-8/Chinese text input via bundled scrcpy-server, and an importable Python batch API. Use whenever automating or inspecting an Android device via ADB, clicking UI elements accurately, writing batch UI workflows, or typing non-ASCII text on a phone.
 ---
 
-# ADB Agent Skill (Precise Click, Multi-Touch, OCR & UTF-8 Text)
+# ADB Agent Skill
 
-Use `scripts/adb_ctrl.py` inside this skill folder instead of raw `adb shell input tap` guesses or `adb shell input text`.
+Use `scripts/adb_ctrl.py` as a black-box CLI for single steps, or `import adb_ctrl` in Python for multi-step batch workflows. Run `python scripts/adb_ctrl.py --help` first instead of reading the script source into context.
 
-`adb` is resolved automatically from `--adb`, `ADB_PATH`, `PATH`, `ANDROID_HOME` / `ANDROID_SDK_ROOT`, or standard Android SDK install paths.
+## Decision Tree
 
-## Mandatory Safety Rules (Prevent Misclicks & Unintended Sharing)
+```
+Task on Android device?
+├─ Single step / exploration (1–4 actions)
+│   └─ Use CLI: inspect -> tap-id / tap-match / double-tap / text / key
+│
+├─ Batch / repetitive / polling loop (e.g. exporting albums, scrolling lists, waiting for progress)
+│   └─ Reconnaissance first (`inspect --xml-only`), then write a Python script importing `adb_ctrl`
+│      using semantic `find_nodes()` (`resource_id` + `text`) and `ScrcpyControlSession`.
+│      See `references/batch-automation.md`.
+│
+└─ Game / Wine / Winlator / SurfaceView (XML returns 0 elements)
+    └─ Use `inspect --grid` (auto-runs RapidOCR if installed), `crop`, `double-tap`, `right-click`.
+       See `references/wine-and-ocr.md`.
+```
 
-1. **Verify foreground (`FOCUS:`) before every tap**: Always inspect the latest `FOCUS:` line and `som.png` / `ELEMENTS` table. Never chain blind coordinate taps across transitions without re-running `inspect`.
-2. **Do NOT trigger external/irreversible actions unasked**: Never tap Share (`分享` / `转发`), social apps (`QQ` / `微信` / `微博` / `朋友圈`), Send (`发送` / `发布`), Payment (`支付` / `转账` / `下单`), Delete/Uninstall (`删除` / `卸载` / `注销`), or `[WARN:high-risk]` elements unless the user explicitly requested that exact action. When a task involves sending, sharing, paying, or deleting, pause and confirm with the user before the final irreversible tap unless explicitly instructed to complete it autonomously.
-3. **Accidentally opened a ShareSheet or wrong app? Back out immediately**: If `inspect` reports `FOCUS_WARNING` (`ChooserActivity` / `ResolverActivity`) or you unexpectedly see a "Share to / 分享到 / QQ / WeChat" sheet when not performing a share task, **do NOT tap anywhere on the popup to dismiss it** (recent contacts or quick-share icons sit right where close/back gestures miss). Immediately run:
-   ```bash
-   python scripts/adb_ctrl.py key back
-   ```
-   and re-run `inspect` to confirm you are back in the intended app.
-4. **Built-in script guardrails & `--force`**: `tap-id` / `tap-match` automatically block clicks if the foreground window changed since the last `inspect` (popup/ad race protection), if a System ShareSheet is active, or if the element is tagged `[WARN:high-risk]`. **Never pass `--force` blindly** — only use `--force` after verifying the screen and confirming the user explicitly asked for that specific action.
+## Core CLI Commands
 
-## Standard Perception-Action Loop
+```bash
+python scripts/adb_ctrl.py doctor                    # Check adb, scrcpy-server, Pillow, OCR, device
+python scripts/adb_ctrl.py inspect                   # FOCUS + UI XML/OCR + SoM (som.png) + auto-grid
+python scripts/adb_ctrl.py inspect --xml-only        # Fast UI XML dump only (skip screenshot; great for polling)
+python scripts/adb_ctrl.py tap-id 12                 # Tap SoM/OCR [id] (--double, --right, --long-press, --strict)
+python scripts/adb_ctrl.py tap-match "Search"        # Match UI XML or OCR element semantically
+python scripts/adb_ctrl.py text "你好世界 123!" --clear --enter   # UTF-8 via scrcpy-server (no APK/IME switch)
+python scripts/adb_ctrl.py swipe 500 800 500 250 --norm
+python scripts/adb_ctrl.py key back
+```
 
-1. **Environment check**:
-   ```bash
-   python scripts/adb_ctrl.py doctor
-   ```
+## Safety Guidelines (Why They Matter)
 
-2. **Inspect screen (foreground focus + UI tree + OCR fallback + pixel grid)**:
-   ```bash
-   python scripts/adb_ctrl.py inspect
-   ```
-   - Prints `FOCUS: <pkg>/<activity>` and flags `[WARN:high-risk]` on sensitive elements.
-   - Automatically runs local `RapidOCR` (if installed via `requirements-ocr.txt`) when `uiautomator` returns 0 elements (e.g. Winlator/Wine, games, Flutter/WebView).
-   - Automatically overlays a semi-transparent pixel coordinate grid onto `som.png` when no elements are detected; pass `--grid` to always overlay it, or `--ocr` to combine UI XML + OCR.
+- **Avoid `ShareSheet` (`ChooserActivity` / `ResolverActivity`) as an automation route**: System share sheets place recent chat contacts and quick-send targets (`QQ`, `WeChat`) right in the top row — one shifted coordinate or race popup can send private data irreversibly. Prefer in-app export, local file managers, or `adb pull`. If `inspect` shows `FOCUS_WARNING` or an unexpected share popup appears, exit immediately with `python scripts/adb_ctrl.py key back` instead of tapping the popup.
+- **Prefer semantic matching over blind coordinates in batches**: UI lists shift and popups appear mid-run. Matching by `resource_id` + `text` (via `find_nodes()` or `tap-match`) stays accurate even if rows scroll, whereas hardcoded `[id]` numbers or pixels can misclick.
+- **Confirm irreversible actions**: Before triggering `[WARN:high-risk]` targets (sharing, sending messages, payments, deleting/uninstalling), verify it matches the user's explicit intent; pass `--strict` when running unattended `tap-id` commands that should abort on unexpected focus changes.
 
-3. **Precise clicking, double-tap, long-press & two-finger right-click**:
-   - **By SoM / OCR ID** (supports `--double`, `--right`, `--long-press`, `--force`):
-     ```bash
-     python scripts/adb_ctrl.py tap-id 12
-     python scripts/adb_ctrl.py tap-id 12 --double
-     python scripts/adb_ctrl.py tap-id 12 --right
-     ```
-   - **By text / `content-desc` / `resource-id`** (auto-falls back to OCR):
-     ```bash
-     python scripts/adb_ctrl.py tap-match "Search"
-     python scripts/adb_ctrl.py tap-match "Game" --double
-     ```
-   - **Direct coordinates** (`--norm` maps `0..1000` to active screen size):
-     ```bash
-     python scripts/adb_ctrl.py tap 540 146
-     python scripts/adb_ctrl.py double-tap 300 70 --interval 60
-     python scripts/adb_ctrl.py multi-tap 300,70 300,70 500,500 --interval 60 --repeat 2
-     python scripts/adb_ctrl.py right-click 500 500
-     python scripts/adb_ctrl.py right-click 500 500 580 500 --mode hold-tap
-     python scripts/adb_ctrl.py long-press 500 500 --duration 650
-     ```
-   - **Crop zoom with pixel grid** for tiny unlabeled icons:
-     ```bash
-     python scripts/adb_ctrl.py crop 0 0 1000 350 --norm
-     ```
+## Practical Gotchas
 
-4. **Direct UTF-8 / Chinese / Emoji text typing**:
-   ```bash
-   python scripts/adb_ctrl.py text "你好世界 Hello 123!" --clear --enter
-   ```
-   - Uses bundled `assets/scrcpy-server` (v3.1) control channel (`SET_CLIPBOARD` + `paste=True`) by default — zero APK install and no input method switching required.
-   - Use `--method adbkeyboard` if a specialized input field blocks clipboard paste and `ADBKeyboard` is installed.
-
-5. **Navigation & gestures**:
-   ```bash
-   python scripts/adb_ctrl.py swipe 500 800 500 250 --norm
-   python scripts/adb_ctrl.py key back
-   ```
+- **Multi-user / privacy spaces (`User 0` vs `User 666` / `999`)**: Unrooted `adb` runs as `User 0` and cannot `adb pull` isolated privacy-space files directly from `/storage/emulated/666`, even though `uiautomator` can read and automate apps running inside that space. Export/move files to `User 0` via the app's UI (e.g. compress + move out) before pulling.
+- **Long batch tasks lock the screen**: Idle screen timeout will lock the device and exit privacy spaces mid-batch. Call `client.keep_awake_ping()` periodically during long transfers or compression waits.
+- **Never read `adb_ctrl.py` blindly**: Call `--help` or read `references/batch-automation.md` for the Python API signatures.

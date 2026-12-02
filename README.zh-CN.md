@@ -22,7 +22,8 @@
 | **视觉坐标辅助** | **全图半透明像素刻度网**（`--grid`） + 局部放大 **`crop`** | 无控件/无文字图标时自动叠加像素坐标网，告别盲猜 |
 | **高速双击 / 连点 / 双指右键** | 内置 **`scrcpy-server` v3.1** `TYPE_INJECT_TOUCH_EVENT` | 毫秒级 `double-tap`、`multi-tap`、`long-press` 与双指并发 `right-click` |
 | **中文 / UTF-8 输入** | 内置 **`scrcpy-server` v3.1** `SET_CLIPBOARD` + `paste=True` | **零 APK 安装、不切输入法**，支持中英文、标点、Emoji 与换行 |
-| **防误触安全护栏** | 前台窗口变化拦截 + 系统分享面板识别 + `[WARN:high-risk]` 标记 | 弹窗/分享页意外抢焦点时自动拦截旧坐标点击（确认无误时可 `--force` 放行） |
+| **批处理 Python API** | 可直接 `import adb_ctrl`（`dump_ui_tree`、`find_nodes`、`keep_awake_ping`）+ `--xml-only` | 无需每步截屏或重复造轮子，语义匹配不怕列表滚动错位 |
+| **柔性安全护栏** | `FOCUS:` 跟踪 + 分享面板警告 + 可选 `--strict` | 发现误入系统分享页或高危按钮时即时警告，不死板阻断正常流程 |
 
 ## 运行环境要求
 
@@ -95,9 +96,9 @@ python scripts/adb_ctrl.py text "你好世界 Hello 123!" --clear --enter
 | 命令 | 说明 | 示例 |
 | :--- | :--- | :--- |
 | `doctor` | 检查 ADB、`scrcpy-server`、Pillow、OCR 与设备信息 | `python scripts/adb_ctrl.py doctor` |
-| `inspect` | 截屏 + 控件树 / OCR（`--ocr`、`--no-ocr`）+ `--grid` 网格 | `python scripts/adb_ctrl.py inspect --grid` |
-| `tap-id <id>` | 对 `[id]` 执行点击（支持 `--double`、`--right`、`--long-press`、`--force`） | `python scripts/adb_ctrl.py tap-id 5 --double` |
-| `tap-match <query>` | 匹配控件或 OCR 文字并操作（支持 `--double`、`--right`、`--ocr`、`--force`） | `python scripts/adb_ctrl.py tap-match "搜索"` |
+| `inspect` | 截屏 + 控件树 / OCR（`--xml-only`、`--ocr`、`--grid`） | `python scripts/adb_ctrl.py inspect --grid` |
+| `tap-id <id>` | 对 `[id]` 执行点击（支持 `--double`、`--right`、`--long-press`、`--strict`） | `python scripts/adb_ctrl.py tap-id 5 --double` |
+| `tap-match <query>` | 匹配控件或 OCR 文字并操作（支持 `--double`、`--right`、`--ocr`、`--strict`） | `python scripts/adb_ctrl.py tap-match "搜索"` |
 | `tap <x> <y>` | 单击像素坐标（`--norm` 使用 `0..1000` 归一化坐标） | `python scripts/adb_ctrl.py tap 500 300 --norm` |
 | `double-tap <x> <y>` | 走 `scrcpy` 毫秒级快速双击（`--interval 60`、`--norm`） | `python scripts/adb_ctrl.py double-tap 300 72` |
 | `long-press <x> <y>` | 走 `scrcpy` 长按（`--duration 650`、`--norm`） | `python scripts/adb_ctrl.py long-press 500 500` |

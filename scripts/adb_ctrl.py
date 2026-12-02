@@ -286,6 +286,17 @@ class AdbClient:
             time.sleep(0.4)
         raise RuntimeError(f"uiautomator dump failed: {last_err}")
 
+    def dump_ui_tree(self, retries: int = 2) -> ET.Element:
+        """Dump UI XML and return parsed ElementTree root without taking a screenshot."""
+        _, _, xml_path, _ = _state_paths(self.serial)
+        self.dump_ui_xml(xml_path, retries=retries)
+        return ET.parse(xml_path).getroot()
+
+    def keep_awake_ping(self, x: int = 540, y: int = 20) -> None:
+        """Send a benign status-bar tap + wakeup key to prevent screen timeout during long batches."""
+        self.keyevent(224)
+        self.tap(x, y)
+
     def tap(self, x: int, y: int) -> None:
         self.shell("input", "tap", str(x), str(y))
 
@@ -303,6 +314,81 @@ def _load_font(size: int):
         return ImageFont.load_default(size=size)
     except TypeError:
         return ImageFont.load_default()
+
+
+def parse_bounds(bounds_str: str) -> tuple[int, int, int, int] | None:
+    m = BOUNDS_RE.match(bounds_str or "")
+    if not m:
+        return None
+    x1, y1, x2, y2 = map(int, m.groups())
+    return x1, y1, x2, y2
+
+
+def find_nodes(
+    root_or_xml: ET.Element | Path | str,
+    *,
+    text: str | None = None,
+    text_contains: str | None = None,
+    desc: str | None = None,
+    desc_contains: str | None = None,
+    resource_id: str | None = None,
+    resource_id_suffix: str | None = None,
+    class_name: str | None = None,
+    clickable: bool | None = None,
+    y_range: tuple[int, int] | None = None,
+) -> list[dict[str, Any]]:
+    """Query UI XML nodes semantically for batch Python scripts."""
+    if isinstance(root_or_xml, (Path, str)):
+        root = ET.parse(root_or_xml).getroot()
+    else:
+        root = root_or_xml
+
+    results: list[dict[str, Any]] = []
+    for node in root.iter("node"):
+        a = node.attrib
+        b = parse_bounds(a.get("bounds", ""))
+        if not b:
+            continue
+        x1, y1, x2, y2 = b
+        cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+        if y_range is not None and not (y_range[0] <= cy <= y_range[1]):
+            continue
+
+        n_text = (a.get("text") or "").strip()
+        n_desc = (a.get("content-desc") or "").strip()
+        n_rid = (a.get("resource-id") or "").strip()
+        n_cls = (a.get("class") or "").split(".")[-1]
+        n_click = a.get("clickable") == "true"
+
+        if text is not None and n_text != text:
+            continue
+        if text_contains is not None and text_contains not in n_text:
+            continue
+        if desc is not None and n_desc != desc:
+            continue
+        if desc_contains is not None and desc_contains not in n_desc:
+            continue
+        if resource_id is not None and n_rid != resource_id:
+            continue
+        if resource_id_suffix is not None and not n_rid.endswith(resource_id_suffix):
+            continue
+        if class_name is not None and n_cls != class_name:
+            continue
+        if clickable is not None and n_click != clickable:
+            continue
+
+        results.append({
+            "text": n_text,
+            "desc": n_desc,
+            "resource_id": n_rid,
+            "class": n_cls,
+            "bounds": [x1, y1, x2, y2],
+            "center": [cx, cy],
+            "clickable": n_click,
+            "editable": "EditText" in n_cls,
+            "scrollable": a.get("scrollable") == "true",
+        })
+    return results
 
 
 def parse_ui_elements(xml_path: Path, screen_w: int, screen_h: int) -> list[dict[str, Any]]:
@@ -810,33 +896,37 @@ def _element_risk_hits(el: dict[str, Any]) -> list[str]:
     return hits
 
 
-def _assert_safe_target(
+def _check_target_safety(
     client: AdbClient,
     target: dict[str, Any],
     saved_focus: str,
-    force: bool,
+    strict: bool = False,
+    force: bool = False,
     now_focus: str | None = None,
 ) -> None:
     if force:
         return
     focus = now_focus if now_focus is not None else client.current_focus()
+    warnings: list[str] = []
     if focus and _is_sharesheet(focus):
-        raise RuntimeError(
-            f"Blocked action on [{target.get('id', '?')}]: foreground is System ShareSheet ({focus!r}). "
-            "Run 'key back' if unintended, or pass --force if explicitly requested."
+        warnings.append(
+            f"foreground is System ShareSheet ({focus!r}) — run 'key back' if unintended"
         )
     if saved_focus and focus and saved_focus != focus:
-        raise RuntimeError(
-            f"Blocked action on [{target.get('id', '?')}]: foreground changed since last inspect "
-            f"({saved_focus!r} -> {focus!r}). Re-run 'inspect' first, or pass --force."
+        warnings.append(
+            f"foreground changed since last inspect ({saved_focus!r} -> {focus!r})"
         )
     hits = _element_risk_hits(target)
     if hits:
-        raise RuntimeError(
-            f"Blocked high-risk target [{target.get('id', '?')}] (text={target.get('text')!r}, "
-            f"desc={target.get('desc')!r}, matched={hits}). Verify user explicitly asked for this, "
-            "then re-run with --force."
+        warnings.append(
+            f"high-risk target [{target.get('id', '?')}] (text={target.get('text')!r}, matched={hits})"
         )
+    if not warnings:
+        return
+    msg = "; ".join(warnings)
+    if strict:
+        raise RuntimeError(f"Blocked by --strict safety guard: {msg}. Pass --force to override.")
+    print(f"SAFETY_WARNING: {msg}", file=sys.stderr)
 
 
 def _execute_point_action(
@@ -905,7 +995,10 @@ def cmd_doctor(args: argparse.Namespace) -> None:
 def cmd_inspect(client: AdbClient, args: argparse.Namespace) -> None:
     raw_path, som_path, xml_path, state_path = _state_paths(client.serial)
     focus = client.current_focus()
-    w, h = client.screencap(raw_path)
+    if args.xml_only:
+        w, h = client.screen_size()
+    else:
+        w, h = client.screencap(raw_path)
 
     elements: list[dict[str, Any]] = []
     xml_ok = True
@@ -919,7 +1012,7 @@ def cmd_inspect(client: AdbClient, args: argparse.Namespace) -> None:
             xml_err = str(exc)
 
     ocr_note = ""
-    should_run_ocr = args.ocr or (not args.no_ocr and len(elements) == 0)
+    should_run_ocr = (not args.xml_only) and (args.ocr or (not args.no_ocr and len(elements) == 0))
     if should_run_ocr:
         if _try_load_ocr() is not None:
             try:
@@ -935,21 +1028,22 @@ def cmd_inspect(client: AdbClient, args: argparse.Namespace) -> None:
         elif len(elements) == 0:
             ocr_note = "No UI XML elements found; install rapidocr-onnxruntime for OCR fallback."
 
-    use_grid = args.grid or (len(elements) == 0)
+    use_grid = (not args.xml_only) and (args.grid or (len(elements) == 0))
     som_warning = ""
-    try:
-        render_som_image(raw_path, som_path, elements, with_grid=use_grid)
-    except Exception as exc:
-        som_warning = str(exc)
-        shutil.copyfile(raw_path, som_path)
+    if not args.xml_only:
+        try:
+            render_som_image(raw_path, som_path, elements, with_grid=use_grid)
+        except Exception as exc:
+            som_warning = str(exc)
+            shutil.copyfile(raw_path, som_path)
 
     state = {
         "serial": client.serial,
         "focus": focus,
         "width": w,
         "height": h,
-        "raw_path": str(raw_path),
-        "som_path": str(som_path),
+        "raw_path": "" if args.xml_only else str(raw_path),
+        "som_path": "" if args.xml_only else str(som_path),
         "elements": elements,
     }
     state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -957,9 +1051,10 @@ def cmd_inspect(client: AdbClient, args: argparse.Namespace) -> None:
     print(f"DEVICE: {client.serial}  SIZE: {w}x{h}  GRID: {'ON' if use_grid else 'OFF'}")
     print(f"FOCUS: {focus or 'unknown'}")
     if focus and _is_sharesheet(focus):
-        print("FOCUS_WARNING: System ShareSheet/Chooser is active! Do NOT tap blindly; run 'key back' if unintended.")
-    print(f"RAW: {raw_path}")
-    print(f"SOM: {som_path}")
+        print("FOCUS_WARNING: System ShareSheet/Chooser is active! Run 'key back' if unintended.")
+    if not args.xml_only:
+        print(f"RAW: {raw_path}")
+        print(f"SOM: {som_path}")
     if not xml_ok:
         print(f"UI_XML_WARNING: {xml_err}")
     if ocr_note:
@@ -997,7 +1092,7 @@ def cmd_tap_id(client: AdbClient, args: argparse.Namespace) -> None:
     target = next((e for e in state["elements"] if e["id"] == args.element_id), None)
     if not target:
         raise ValueError(f"Element id [{args.element_id}] not found in last inspect state.")
-    _assert_safe_target(client, target, state.get("focus", ""), force=args.force)
+    _check_target_safety(client, target, state.get("focus", ""), strict=args.strict, force=args.force)
     cx = target["center"][0] + args.offset_x
     cy = target["center"][1] + args.offset_y
     w, h = int(state["width"]), int(state["height"])
@@ -1008,7 +1103,7 @@ def cmd_tap_id(client: AdbClient, args: argparse.Namespace) -> None:
 def cmd_tap_match(client: AdbClient, args: argparse.Namespace) -> None:
     raw_path, _, xml_path, _ = _state_paths(client.serial)
     focus = client.current_focus()
-    w, h = client.screencap(raw_path)
+    w, h = client.screen_size()
     elements: list[dict[str, Any]] = []
     if not args.ocr:
         try:
@@ -1023,6 +1118,7 @@ def cmd_tap_match(client: AdbClient, args: argparse.Namespace) -> None:
         if (q in e["text"]) or (q in e["desc"]) or (q == e["resource_id"])
     ]
     if not matches and _try_load_ocr() is not None:
+        w, h = client.screencap(raw_path)
         ocr_elems = detect_ocr_elements(raw_path, start_id=len(elements) + 1)
         matches = [e for e in ocr_elems if q.lower() in e["text"].lower()]
 
@@ -1030,7 +1126,7 @@ def cmd_tap_match(client: AdbClient, args: argparse.Namespace) -> None:
         raise ValueError(f"No UI or OCR element matching {q!r} found.")
     idx = min(args.index, len(matches) - 1)
     target = matches[idx]
-    _assert_safe_target(client, target, focus, force=args.force, now_focus=focus)
+    _check_target_safety(client, target, focus, strict=args.strict, force=args.force, now_focus=focus)
     cx, cy = target["center"]
     label = f"match #{idx} for {q!r} "
     _execute_point_action(client, cx, cy, w, h, args, label=label)
@@ -1169,9 +1265,14 @@ def _add_point_action_flags(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--duration", type=int, default=650, help="Long-press duration ms (default: 650)")
     sp.add_argument("--right-mode", choices=["simultaneous", "hold-tap"], default="simultaneous")
     sp.add_argument(
+        "--strict",
+        action="store_true",
+        help="Hard-block focus-change, ShareSheet, and [WARN:high-risk] taps instead of warning",
+    )
+    sp.add_argument(
         "--force",
         action="store_true",
-        help="Bypass focus-change, ShareSheet, and [WARN:high-risk] target guards",
+        help="Suppress safety warnings / bypass --strict guard",
     )
 
 
@@ -1187,6 +1288,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_doc.set_defaults(func=cmd_doctor)
 
     sp_ins = sub.add_parser("inspect", help="Capture screen, dump UI XML / OCR, render SoM & optional pixel grid")
+    sp_ins.add_argument("--xml-only", action="store_true", help="Fast UI XML dump only (skip screenshot & SoM)")
     sp_ins.add_argument("--no-xml", action="store_true", help="Skip uiautomator dump")
     sp_ins.add_argument("--ocr", action="store_true", help="Force RapidOCR text detection (hybrid with UI XML)")
     sp_ins.add_argument("--no-ocr", action="store_true", help="Disable automatic OCR fallback when XML is empty")

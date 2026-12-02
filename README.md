@@ -22,7 +22,8 @@ When LLMs control Android devices via raw `adb`, standard commands hit hard wall
 | **Visual Coordinate Aids** | Whole-screen semi-transparent **pixel grid** (`--grid`) + **`crop`** zoom | Auto-overlays pixel ruler when no UI/OCR elements exist |
 | **Fast Double-Tap & Multi-Touch** | Bundled **`scrcpy-server` v3.1** `TYPE_INJECT_TOUCH_EVENT` | `double-tap` (`~60ms`), `multi-tap`, `long-press`, and **two-finger `right-click`** |
 | **UTF-8 / Chinese Typing** | Bundled **`scrcpy-server` v3.1** `SET_CLIPBOARD` + `paste=True` | Zero APK install, preserves active IME, handles CJK & Emoji |
-| **Safety Guardrails** | Focus-change check + ShareSheet detection + `[WARN:high-risk]` | Blocks stale clicks when popups/ShareSheets appear unexpectedly (override with `--force`) |
+| **Batch Python API** | Importable `adb_ctrl` (`dump_ui_tree`, `find_nodes`, `keep_awake_ping`) + `--xml-only` | Write fast semantic loops without per-step screenshots or rigid locks |
+| **Safety Guardrails** | `FOCUS:` tracking + ShareSheet warnings + optional `--strict` | Alerts on ShareSheet / `[WARN:high-risk]` targets without blocking normal batches |
 
 ## Requirements
 
@@ -95,9 +96,9 @@ Subcommands:
 | Command | Description | Example |
 | :--- | :--- | :--- |
 | `doctor` | Check ADB, `scrcpy-server`, Pillow, OCR, and device info | `python scripts/adb_ctrl.py doctor` |
-| `inspect` | Screenshot + UI XML / OCR (`--ocr`, `--no-ocr`) + `--grid` | `python scripts/adb_ctrl.py inspect --grid` |
-| `tap-id <id>` | Act on `[id]` (`--double`, `--right`, `--long-press`, `--force`) | `python scripts/adb_ctrl.py tap-id 5 --double` |
-| `tap-match <query>` | Match UI XML or OCR element (`--double`, `--right`, `--ocr`, `--force`) | `python scripts/adb_ctrl.py tap-match "Search"` |
+| `inspect` | Screenshot + UI XML / OCR (`--xml-only`, `--ocr`, `--grid`) | `python scripts/adb_ctrl.py inspect --grid` |
+| `tap-id <id>` | Act on `[id]` (`--double`, `--right`, `--long-press`, `--strict`) | `python scripts/adb_ctrl.py tap-id 5 --double` |
+| `tap-match <query>` | Match UI XML or OCR element (`--double`, `--right`, `--ocr`, `--strict`) | `python scripts/adb_ctrl.py tap-match "Search"` |
 | `tap <x> <y>` | Single tap (`--norm` for `0..1000`) | `python scripts/adb_ctrl.py tap 500 300 --norm` |
 | `double-tap <x> <y>` | Fast `scrcpy` double-tap (`--interval 60`, `--norm`) | `python scripts/adb_ctrl.py double-tap 300 72` |
 | `long-press <x> <y>` | Long-press via `scrcpy` (`--duration 650`, `--norm`) | `python scripts/adb_ctrl.py long-press 500 500` |
