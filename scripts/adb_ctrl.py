@@ -653,7 +653,12 @@ class ScrcpyControlSession:
                 f"cleanup=false log_level=error"
             ),
         ]
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
         ready = False
         for _ in range(40):
             if self.proc.poll() is not None:
@@ -683,12 +688,18 @@ class ScrcpyControlSession:
                 pass
         if self.local_port:
             self.client.run("forward", "--remove", f"tcp:{self.local_port}", check=False)
-        if self.proc is not None and self.proc.poll() is None:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+            if self.proc.stdout is not None:
+                try:
+                    self.proc.stdout.close()
+                except OSError:
+                    pass
 
     def set_clipboard(self, text: str, paste: bool = True) -> None:
         assert self.sock is not None
@@ -1304,6 +1315,12 @@ def cmd_chain(client: AdbClient, args: argparse.Namespace) -> None:
             ctrl_session.__enter__()
         return ctrl_session
 
+    def close_ctrl() -> None:
+        nonlocal ctrl_session
+        if ctrl_session is not None:
+            ctrl_session.__exit__(None, None, None)
+            ctrl_session = None
+
     try:
         for raw_step in args.steps:
             tokens = shlex.split(raw_step)
@@ -1323,8 +1340,12 @@ def cmd_chain(client: AdbClient, args: argparse.Namespace) -> None:
 
             if verb == "tap":
                 x, y, w, h = _resolve_point(client, sub_args.x, sub_args.y, sub_args.norm, screen=(w, h))
-                get_ctrl().tap(x, y, w, h)
-                print(f"Tapped ({x}, {y}) via scrcpy")
+                if ctrl_session is not None:
+                    ctrl_session.tap(x, y, w, h)
+                    print(f"Tapped ({x}, {y}) via scrcpy")
+                else:
+                    client.tap(x, y)
+                    print(f"Tapped ({x}, {y})")
             elif verb == "double-tap":
                 x, y, w, h = _resolve_point(client, sub_args.x, sub_args.y, sub_args.norm, screen=(w, h))
                 get_ctrl().double_tap(x, y, w, h, interval_ms=sub_args.interval, hold_ms=sub_args.hold)
@@ -1344,7 +1365,10 @@ def cmd_chain(client: AdbClient, args: argparse.Namespace) -> None:
             elif verb == "swipe":
                 x1, y1, w, h = _resolve_point(client, sub_args.x1, sub_args.y1, sub_args.norm, screen=(w, h))
                 x2, y2, _, _ = _resolve_point(client, sub_args.x2, sub_args.y2, sub_args.norm, screen=(w, h))
-                get_ctrl().swipe(x1, y1, x2, y2, w, h, duration_ms=sub_args.duration)
+                if ctrl_session is not None:
+                    ctrl_session.swipe(x1, y1, x2, y2, w, h, duration_ms=sub_args.duration)
+                else:
+                    client.swipe(x1, y1, x2, y2, sub_args.duration)
                 print(f"Swiped ({x1}, {y1}) -> ({x2}, {y2}) in {sub_args.duration}ms")
             elif verb == "text" and sub_args.method in ("auto", "scrcpy") and not sub_args.clear:
                 get_ctrl().set_clipboard(sub_args.content, paste=True)
@@ -1353,12 +1377,12 @@ def cmd_chain(client: AdbClient, args: argparse.Namespace) -> None:
                     client.keyevent("enter")
                 print(f"Typed {len(sub_args.content)} chars via scrcpy: {sub_args.content!r}")
             else:
+                close_ctrl()
                 sub_args.func(client, sub_args)
                 if verb == "inspect":
                     w, h = client.screen_size()
     finally:
-        if ctrl_session is not None:
-            ctrl_session.__exit__(None, None, None)
+        close_ctrl()
 
 
 def _add_point_action_flags(sp: argparse.ArgumentParser) -> None:
@@ -1500,6 +1524,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(line_buffering=True)
     parser = build_parser()
     args = parser.parse_args()
     if args.cmd == "doctor":
